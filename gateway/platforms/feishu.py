@@ -156,6 +156,7 @@ _MARKDOWN_HINT_RE = re.compile(
 # Detect markdown tables: a line starting with | followed by a separator line.
 # Feishu post-type 'md' elements do not render tables, so we force text mode.
 _MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\n\|[-|: ]+\|", re.MULTILINE)
+_MARKDOWN_TABLE_SEPARATOR_RE = re.compile(r"^\|\s*[:\-| ]+\|\s*$")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
@@ -605,6 +606,162 @@ def _build_markdown_post_rows(content: str) -> List[List[Dict[str, str]]]:
 
     _flush_current()
     return rows or [[{"tag": "md", "text": content}]]
+
+
+def _split_markdown_table_row(row: str) -> List[str]:
+    stripped = row.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip().replace("\|", "|") for cell in stripped.split("|")]
+
+
+def _normalize_table_cell_text(text: str) -> str:
+    # Card table cells are plain text, so we only unwrap the markdown that
+    # commonly appears in summaries and keep underscores intact for IDs such as
+    # ddmm_ai_ym_tg_a_v30_sc0p.
+    normalized = _normalize_feishu_text(text or "")
+    normalized = _MARKDOWN_LINK_RE.sub(lambda m: m.group(1), normalized)
+    normalized = re.sub(r"~~([^~\n]+)~~", r"\1", normalized)
+    normalized = re.sub(r"<u>([\s\S]*?)</u>", r"\1", normalized)
+    normalized = re.sub(r"`([^`\n]+)`", r"\1", normalized)
+    normalized = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", normalized)
+    normalized = re.sub(r"\*([^*\n]+)\*", r"\1", normalized)
+    return normalized.strip()
+
+
+def _iter_markdown_content_blocks(content: str) -> List[Dict[str, Any]]:
+    if not content:
+        return [{"type": "markdown", "content": ""}]
+
+    lines = content.replace("\r\n", "\n").split("\n")
+    blocks: List[Dict[str, Any]] = []
+    text_buffer: List[str] = []
+    total_lines = len(lines)
+    index = 0
+
+    def _flush_text() -> None:
+        nonlocal text_buffer
+        if not text_buffer:
+            return
+        segment = "\n".join(text_buffer).strip("\n")
+        if segment.strip():
+            blocks.append({"type": "markdown", "content": segment})
+        text_buffer = []
+
+    while index < total_lines:
+        current_line = lines[index]
+        if (
+            current_line.strip().startswith("|")
+            and index + 1 < total_lines
+            and _MARKDOWN_TABLE_SEPARATOR_RE.match(lines[index + 1].strip())
+        ):
+            _flush_text()
+
+            table_lines = [current_line, lines[index + 1]]
+            index += 2
+            while index < total_lines and lines[index].strip().startswith("|"):
+                table_lines.append(lines[index])
+                index += 1
+
+            header_cells = _split_markdown_table_row(table_lines[0])
+            body_rows = [
+                _split_markdown_table_row(row)
+                for row in table_lines[2:]
+                if row.strip() and row.strip() != "|"
+            ]
+            if header_cells and body_rows:
+                blocks.append(
+                    {
+                        "type": "table",
+                        "headers": header_cells,
+                        "rows": body_rows,
+                    }
+                )
+                continue
+
+            text_buffer.extend(table_lines)
+            continue
+
+        text_buffer.append(current_line)
+        index += 1
+
+    _flush_text()
+    return blocks or [{"type": "markdown", "content": content}]
+
+
+def _build_interactive_card_payload(content: str) -> Dict[str, Any]:
+    if not _MARKDOWN_TABLE_RE.search(content):
+        return {
+            "config": {"wide_screen_mode": True},
+            "elements": [
+                {"tag": "markdown", "content": content},
+            ],
+        }
+
+    elements: List[Dict[str, Any]] = []
+    for block in _iter_markdown_content_blocks(content):
+        if block["type"] == "markdown":
+            markdown = block["content"].strip()
+            if markdown:
+                elements.append({"tag": "markdown", "content": markdown})
+            continue
+
+        headers = block.get("headers") or []
+        rows = block.get("rows") or []
+        column_count = max(len(headers), max((len(row) for row in rows), default=0))
+        if column_count <= 0:
+            continue
+
+        normalized_headers = [
+            _normalize_table_cell_text(headers[idx]) if idx < len(headers) else ""
+            for idx in range(column_count)
+        ]
+        columns = [
+            {
+                "name": f"col_{idx}",
+                "display_name": normalized_headers[idx] or f"列{idx + 1}",
+                "data_type": "text",
+                "horizontal_align": "left",
+            }
+            for idx in range(column_count)
+        ]
+
+        data_rows: List[Dict[str, str]] = []
+        for row in rows:
+            padded = list(row[:column_count]) + [""] * max(0, column_count - len(row))
+            data_rows.append(
+                {
+                    f"col_{idx}": _normalize_table_cell_text(padded[idx])
+                    for idx in range(column_count)
+                }
+            )
+
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": min(max(len(data_rows), 1), 20),
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                },
+                "columns": columns,
+                "rows": data_rows,
+            }
+        )
+
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "body": {
+            "direction": "vertical",
+            "padding": "12px 12px 12px 12px",
+            "elements": elements or [{"tag": "markdown", "content": content}],
+        },
+    }
 
 
 def parse_feishu_post_payload(
@@ -4222,16 +4379,8 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables; sending
-        # table content as post causes the message to appear blank on the client.
-        # Force plain text for anything that looks like a markdown table.
-        if _MARKDOWN_TABLE_RE.search(content):
-            text_payload = {"text": content}
-            return "text", json.dumps(text_payload, ensure_ascii=False)
-        if _MARKDOWN_HINT_RE.search(content):
-            return "post", _build_markdown_post_payload(content)
-        text_payload = {"text": content}
-        return "text", json.dumps(text_payload, ensure_ascii=False)
+        card = _build_interactive_card_payload(content)
+        return "interactive", json.dumps(card, ensure_ascii=False)
 
     async def _send_uploaded_file_message(
         self,
